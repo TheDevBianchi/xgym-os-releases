@@ -1,0 +1,49 @@
+name: Build Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version already prepared
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download prepared application
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'INVALID_VERSION' }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION" | ConvertFrom-Json
+          if (-not $release.draft) { throw 'RELEASE_NOT_DRAFT' }
+          gh release download "v$env:RELEASE_VERSION" --repo $env:GITHUB_REPOSITORY --pattern "application-$env:RELEASE_VERSION.zip" --dir input
+          if ($LASTEXITCODE -ne 0) { throw 'INPUT_DOWNLOAD_FAILED' }
+          Expand-Archive -LiteralPath "input/application-$env:RELEASE_VERSION.zip" -DestinationPath app
+          $package = Get-Content -Raw app/package.json | ConvertFrom-Json
+          if ($package.version -ne $env:RELEASE_VERSION -or $package.name -ne 'xgym-os') { throw 'PACKAGE_MISMATCH' }
+      - name: Package installer
+        shell: pwsh
+        run: |
+          npm install --prefix tools electron-builder@26.18.0 --ignore-scripts --no-audit
+          if ($LASTEXITCODE -ne 0) { throw 'TOOL_INSTALL_FAILED' }
+          node tools/node_modules/electron-builder/out/cli/cli.js --projectDir app --config electron-builder.remote.yml --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'PACKAGE_FAILED' }
+      - name: Upload installer to draft
+        shell: pwsh
+        run: |
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION" | ConvertFrom-Json
+          if (-not $release.draft) { throw 'RELEASE_NOT_DRAFT' }
+          $installer = Get-Item "release/XGYM-OS-Actualizar-$env:RELEASE_VERSION.exe"
+          $report = @{ version = $env:RELEASE_VERSION; size = $installer.Length; sha512 = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $installer.FullName -Algorithm SHA512).Hash)); sha256 = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash }
+          $report | ConvertTo-Json | Set-Content release/build-report.json
+          gh release upload "v$env:RELEASE_VERSION" --repo $env:GITHUB_REPOSITORY $installer.FullName "$($installer.FullName).blockmap" release/latest.yml release/build-report.json --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'RELEASE_UPLOAD_FAILED' }
