@@ -23,10 +23,15 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'INVALID_VERSION' }
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION" | ConvertFrom-Json
+          $release = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" | ConvertFrom-Json) | Where-Object tag_name -eq "v$env:RELEASE_VERSION" | Select-Object -First 1
           if (-not $release.draft) { throw 'RELEASE_NOT_DRAFT' }
-          gh release download "v$env:RELEASE_VERSION" --repo $env:GITHUB_REPOSITORY --pattern "application-$env:RELEASE_VERSION.zip" --dir input
-          if ($LASTEXITCODE -ne 0) { throw 'INPUT_DOWNLOAD_FAILED' }
+          $asset = $release.assets | Where-Object name -eq "application-$env:RELEASE_VERSION.zip"
+          if (-not $asset) { throw 'INPUT_MISSING' }
+          New-Item -ItemType Directory -Path input | Out-Null
+          $headers = @{Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream'}
+          Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" -Headers $headers -OutFile "input/application-$env:RELEASE_VERSION.zip"
+          $digest = 'sha256:' + (Get-FileHash "input/application-$env:RELEASE_VERSION.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.digest -and $asset.digest -ne $digest) { throw 'INPUT_HASH_MISMATCH' }
           Expand-Archive -LiteralPath "input/application-$env:RELEASE_VERSION.zip" -DestinationPath app
           $package = Get-Content -Raw app/package.json | ConvertFrom-Json
           if ($package.version -ne $env:RELEASE_VERSION -or $package.name -ne 'xgym-os') { throw 'PACKAGE_MISMATCH' }
@@ -40,10 +45,15 @@ jobs:
       - name: Upload installer to draft
         shell: pwsh
         run: |
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION" | ConvertFrom-Json
+          $release = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" | ConvertFrom-Json) | Where-Object tag_name -eq "v$env:RELEASE_VERSION" | Select-Object -First 1
           if (-not $release.draft) { throw 'RELEASE_NOT_DRAFT' }
           $installer = Get-Item "release/XGYM-OS-Actualizar-$env:RELEASE_VERSION.exe"
           $report = @{ version = $env:RELEASE_VERSION; size = $installer.Length; sha512 = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash $installer.FullName -Algorithm SHA512).Hash)); sha256 = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash }
           $report | ConvertTo-Json | Set-Content release/build-report.json
-          gh release upload "v$env:RELEASE_VERSION" --repo $env:GITHUB_REPOSITORY $installer.FullName "$($installer.FullName).blockmap" release/latest.yml release/build-report.json --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'RELEASE_UPLOAD_FAILED' }
+          $headers = @{Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'}
+          foreach ($file in @($installer, (Get-Item "$($installer.FullName).blockmap"), (Get-Item release/latest.yml), (Get-Item release/build-report.json))) {
+            $prior = $release.assets | Where-Object name -eq $file.Name
+            if ($prior) { Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($prior.id)" -Headers $headers -Method Delete | Out-Null }
+            $uri = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($release.id)/assets?name=" + [Uri]::EscapeDataString($file.Name)
+            Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $file.FullName -ContentType 'application/octet-stream' -TimeoutSec 600 | Out-Null
+          }
