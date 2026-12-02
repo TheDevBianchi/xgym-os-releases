@@ -25,14 +25,36 @@ jobs:
           if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'INVALID_VERSION' }
           $release = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" | ConvertFrom-Json) | Where-Object tag_name -eq "v$env:RELEASE_VERSION" | Select-Object -First 1
           if (-not $release.draft) { throw 'RELEASE_NOT_DRAFT' }
-          $asset = $release.assets | Where-Object name -eq "application-$env:RELEASE_VERSION.zip"
-          if (-not $asset) { throw 'INPUT_MISSING' }
           New-Item -ItemType Directory -Path input | Out-Null
           $headers = @{Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream'}
-          Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" -Headers $headers -OutFile "input/application-$env:RELEASE_VERSION.zip"
-          $digest = 'sha256:' + (Get-FileHash "input/application-$env:RELEASE_VERSION.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($asset.digest -and $asset.digest -ne $digest) { throw 'INPUT_HASH_MISMATCH' }
-          Expand-Archive -LiteralPath "input/application-$env:RELEASE_VERSION.zip" -DestinationPath app
+          $archive = "input/application-$env:RELEASE_VERSION.zip"
+          $asset = $release.assets | Where-Object name -eq "application-$env:RELEASE_VERSION.zip"
+          if ($asset) {
+            Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" -Headers $headers -OutFile $archive
+            $digest = 'sha256:' + (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($asset.digest -and $asset.digest -ne $digest) { throw 'INPUT_HASH_MISMATCH' }
+          } else {
+            $manifestAsset = $release.assets | Where-Object name -eq "application-$env:RELEASE_VERSION.manifest.json"
+            if (-not $manifestAsset) { throw 'INPUT_MISSING' }
+            Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($manifestAsset.id)" -Headers $headers -OutFile input/manifest.json
+            $manifest = Get-Content -Raw input/manifest.json | ConvertFrom-Json
+            if ($manifest.file -ne "application-$env:RELEASE_VERSION.zip" -or $manifest.parts.Count -gt 100) { throw 'INVALID_MANIFEST' }
+            $combined = [IO.File]::Create((Join-Path (Get-Location) $archive))
+            try {
+              foreach ($part in $manifest.parts) {
+                if ($part.name -notmatch '^application-\d+\.\d+\.\d+\.zip\.part\d{3}$') { throw 'INVALID_PART_NAME' }
+                $remote = $release.assets | Where-Object name -eq $part.name
+                if (-not $remote -or $remote.size -ne $part.size) { throw 'PART_MISSING' }
+                $partFile = Join-Path input $part.name
+                Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/assets/$($remote.id)" -Headers $headers -OutFile $partFile
+                if ((Get-FileHash $partFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $part.sha256) { throw 'PART_HASH_MISMATCH' }
+                $stream = [IO.File]::OpenRead((Resolve-Path $partFile))
+                try { $stream.CopyTo($combined) } finally { $stream.Dispose() }
+              }
+            } finally { $combined.Dispose() }
+            if ((Get-Item $archive).Length -ne $manifest.size -or (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.sha256) { throw 'INPUT_HASH_MISMATCH' }
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath app
           $package = Get-Content -Raw app/package.json | ConvertFrom-Json
           if ($package.version -ne $env:RELEASE_VERSION -or $package.name -ne 'xgym-os') { throw 'PACKAGE_MISMATCH' }
       - name: Package installer
@@ -57,3 +79,4 @@ jobs:
             $uri = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($release.id)/assets?name=" + [Uri]::EscapeDataString($file.Name)
             Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -InFile $file.FullName -ContentType 'application/octet-stream' -TimeoutSec 600 | Out-Null
           }
+
